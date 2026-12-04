@@ -205,7 +205,7 @@ async function load(){
   const params=new URLSearchParams(center)
   try{
     const local=location.hostname==='127.0.0.1' || location.hostname==='localhost'
-    const feedOrigin='' // Set to the deployed Worker origin for GitHub Pages.
+    const feedOrigin='https://flight-tracker-feed.jason-stuart27.workers.dev'
     if(!local && !feedOrigin) throw Error('The live aircraft feed is awaiting configuration.')
     const response=await fetch(`${local?'':feedOrigin}/api/flights?${params}`,{
       signal:AbortSignal.any([request.signal,AbortSignal.timeout(15000)])
