@@ -207,14 +207,21 @@ async function load(){
     const local=location.hostname==='127.0.0.1' || location.hostname==='localhost'
     const feedOrigin='' // Set to the deployed Worker origin for GitHub Pages.
     if(!local && !feedOrigin) throw Error('The live aircraft feed is awaiting configuration.')
-    const response=await fetch(`${local?'':feedOrigin}/api/flights?${params}`,{signal:request.signal})
+    const response=await fetch(`${local?'':feedOrigin}/api/flights?${params}`,{
+      signal:AbortSignal.any([request.signal,AbortSignal.timeout(15000)])
+    })
     const result=await response.json()
     if(!response.ok) throw Error(result.error)
     if(request.signal.aborted)return
     render(result.flights)
     el('status').textContent=result.flights.length+' aircraft reported · '+result.source+' · '+new Date(result.updatedAt).toLocaleTimeString()
   }catch(error){
-    if(!request.signal.aborted)el('status').textContent=error.message+' Any displayed positions may be stale.'
+    if(!request.signal.aborted){
+      const message=error.name==='TimeoutError'?'The live aircraft feed timed out.':error.message
+      const loading=el('aircraft-loading')
+      if(loading)loading.replaceWith(node('p','Live aircraft data is unavailable.'))
+      el('status').textContent=message+(markers.size?' Displayed positions may be stale.':'')
+    }
   }finally{if(controller===request)controller=null}
 }
 function search(){
@@ -233,7 +240,9 @@ function search(){
     map.fitBounds(radius.getBounds(),{padding:[16,16]})
   }
   el('status').textContent='Looking for aircraft…'
-  el('list').replaceChildren(node('p','Loading…'))
+  const loading=node('p','Loading…')
+  loading.id='aircraft-loading'
+  el('list').replaceChildren(loading)
   load()
 }
 el('search').onsubmit=event=>{event.preventDefault();search()}
