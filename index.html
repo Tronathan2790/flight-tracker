@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nearby flights</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  *{box-sizing:border-box}body{margin:0;background:#edf2f8;color:#14243a;font:16px system-ui}
+  main{max-width:1200px;margin:auto;padding:clamp(12px,3vw,32px)}
+  h1{margin:.25rem 0;font-size:clamp(2rem,5vw,3.5rem)}p{line-height:1.5}
+  form,.panel{border:1px solid #c9d5e5;background:#fff;border-radius:14px;padding:16px}
+  form{display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{display:grid;gap:4px;font-size:.85rem;font-weight:600}
+  input,select,button{font:inherit;border:1px solid #9faec0;border-radius:8px;background:white;color:inherit;padding:8px 10px;min-height:42px}
+  input{width:115px}button{cursor:pointer}button:disabled{opacity:.6}
+  .primary{background:#174f9a;color:white;border-color:#174f9a} :focus-visible{outline:3px solid #1666c9;outline-offset:2px}
+  .layout{display:grid;grid-template-columns:minmax(0,2fr) minmax(245px,1fr);gap:14px}
+  #map{min-height:480px;border:1px solid #a6b6cb;border-radius:14px;background:#dbe5ee}
+  #list{max-height:400px;overflow:auto;display:grid;gap:8px}
+  #list button{text-align:left;width:100%}
+  #list button[aria-pressed=true]{background:#dcecff;border-color:#174f9a}
+  #details{margin-top:14px}
+  #details img{display:block;width:100%;max-width:360px;border-radius:8px}
+  #route-map{height:250px;border-radius:8px;background:#dbe5ee}
+  #route-map[hidden]{display:none}
+  #details dt{font-weight:600}
+  #details dd{margin:0 0 10px}
+  .plane{font-size:22px;line-height:24px;color:#174f9a;text-shadow:0 0 4px white}
+  .muted{color:#465a74}footer{margin-top:14px}
+  @media(max-width:680px){.layout{grid-template-columns:1fr}#map{min-height:340px}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Nearby flights</h1>
+  <p class="muted">Track aircraft reported by the live feed around a place you choose.</p>
+  <form id="search">
+    <button id="locate" class="primary" type="button">Use my location</button>
+    <label>Latitude<input id="lat" type="number" min="-90" max="90" step="any" value="-34.1855" required></label>
+    <label>Longitude<input id="lon" type="number" min="-180" max="180" step="any" value="142.1625" required></label>
+    <label>Radius<select id="radius"><option>25</option><option>50</option><option selected>100</option><option>150</option><option>200</option></select></label>
+    <button type="submit">Show flights</button>
+    <button id="pause" type="button" disabled>Pause refresh</button>
+  </form>
+  <p id="status" role="status">Search around Mildura or use your location.</p>
+  <div class="layout">
+    <section id="map" aria-label="Map of nearby aircraft"></section>
+    <section class="panel"><h2>Aircraft</h2><div id="list"><p>Choose a search area to get started.</p></div></section>
+  </div>
+  <section id="details" class="panel" hidden aria-labelledby="details-title">
+    <h2 id="details-title"></h2>
+    <div id="details-content" aria-live="polite"></div>
+    <div id="route-map" aria-label="Map of departure and destination airports" hidden></div>
+  </section>
+  <footer class="muted">Coverage depends on receiver availability. The aircraft feed receives a rounded search area. Map tiles load for the area displayed.</footer>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// Leaflet keeps this interactive map lightweight and avoids a frontend build step.
+const el=id=>document.getElementById(id)
+const node=(tag,value)=>{const result=document.createElement(tag);result.textContent=value;return result}
+let map, aircraft, area, controller, center, paused=false, selected
+const markers=new Map()
+let detailsRequest, routeMap, routeLayer
+const format=(n,scale,unit)=>Number.isFinite(n)?Math.round(n*scale).toLocaleString()+unit:'Unavailable'
+if(window.L){
+  map=L.map('map').setView([-34.1855,142.1625],8)
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+    attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',maxZoom:19
+  }).addTo(map)
+  aircraft=L.layerGroup().addTo(map)
+  area=L.layerGroup().addTo(map)
+}else el('map').textContent='The map library could not load. The aircraft list still works.'
+
+async function lookup(path, signal){
+  const response=await fetch('https://api.adsbdb.com/v0/'+path,{signal})
+  if(!response.ok) return null
+  return (await response.json()).response
+}
+
+function showRoute(origin,destination){
+  const airports=[origin,destination]
+  const points=airports.map(airport=>[airport?.latitude,airport?.longitude])
+  if(!window.L || !points.every(point=>point.every(Number.isFinite)))return
+  const longitudeDelta=(points[1][1]-points[0][1]+540)%360-180
+  points[1][1]=points[0][1]+longitudeDelta
+  el('route-map').hidden=false
+  if(!routeMap){
+    routeMap=L.map('route-map',{scrollWheelZoom:false})
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+      attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',maxZoom:19
+    }).addTo(routeMap)
+    routeLayer=L.layerGroup().addTo(routeMap)
+  }
+  const line=L.polyline(points,{color:'#174f9a',dashArray:'6 5'}).addTo(routeLayer)
+  points.forEach((point,index)=>{
+    const label=(index===0?'Departure: ':'Destination: ')+(airports[index].iata_code || airports[index].name)
+    L.marker(point,{title:label}).bindTooltip(node('span',label)).addTo(routeLayer)
+  })
+  routeMap.invalidateSize()
+  routeMap.fitBounds(line.getBounds(),{padding:[26,26],maxZoom:10})
+}
+
+async function selectFlight(flight){
+  selected=flight.id
+  detailsRequest?.abort()
+  const request=new AbortController()
+  detailsRequest=request
+  routeLayer?.clearLayers()
+  el('route-map').hidden=true
+  el('details').hidden=false
+  el('details-title').textContent=flight.callsign || flight.id || 'Unidentified aircraft'
+  el('details-content').replaceChildren(node('p','Looking up aircraft and route…'))
+  const signal=AbortSignal.any([request.signal,AbortSignal.timeout(8000)])
+  const [airframe,route]=await Promise.allSettled([
+    /^[0-9a-f]{6}$/i.test(flight.id) ? lookup('aircraft/'+flight.id,signal) : null,
+    flight.callsign ? lookup('callsign/'+encodeURIComponent(flight.callsign),signal) : null
+  ])
+  if(request.signal.aborted)return
+  const aircraftInfo=airframe.value?.aircraft
+  const {origin,destination,callsign_iata}=route.value?.flightroute || {}
+  const airportLabel=airport=>airport ? [airport.iata_code || airport.icao_code,airport.name].filter(Boolean).join(' · ') : 'Unavailable'
+  const model=[aircraftInfo?.manufacturer,aircraftInfo?.type].filter(Boolean).join(' ')
+  const fields=[
+    ['Aircraft model',model || flight.typeCode || 'Unavailable'],
+    ['Departure airport',airportLabel(origin)],
+    ['Destination airport',airportLabel(destination)],
+  ]
+  const list=node('dl')
+  for(const [label,value] of fields)list.append(node('dt',label),node('dd',value))
+  const photo=aircraftInfo?.url_photo_thumbnail || aircraftInfo?.url_photo
+  let preview=node('p','Aircraft photo unavailable.')
+  if(/^https:\/\//i.test(photo || '')){
+    preview=node('img')
+    preview.alt=[model,aircraftInfo.registration].filter(Boolean).join(' · ') || 'Aircraft photo'
+    preview.referrerPolicy='no-referrer'
+    preview.onerror=()=>preview.replaceWith(node('p','Aircraft photo unavailable.'))
+    preview.src=photo
+  }
+  const content=el('details-content')
+  content.replaceChildren(preview,list)
+  if(preview.tagName==='IMG')content.append(node('small','Aircraft photo via ADSBDB / Airport-Data'))
+  if(origin && destination)content.append(node('p','Route lookup by callsign · dashed line connects the airports.'))
+  showRoute(origin,destination)
+
+}
+
+function render(flights){
+  aircraft?.clearLayers()
+  markers.clear()
+  const rows=flights.map(f=>{
+    const title=f.callsign || f.id || 'Unidentified aircraft'
+    const altitude=format(f.altitudeM,3.28084,' ft')
+    const speed=format(f.speedMps,3.6,' km/h')
+    const heading=format(f.heading,1,'°')
+    const description=[altitude,speed,heading].join(' · ')
+    const button=node('button',title+' — '+description)
+    button.setAttribute('aria-pressed',String(selected===f.id))
+    const select=()=>{
+      selectFlight(f)
+      for(const row of el('list').querySelectorAll('button')) row.setAttribute('aria-pressed',String(row===button))
+    }
+    button.onclick=()=>{select();if(map){map.panTo([f.lat,f.lon]);markers.get(f.id)?.openPopup()}}
+    if(aircraft){
+      const icon=node('span','✈')
+      icon.style.display='block'
+      icon.style.transform='rotate('+(Number.isFinite(f.heading)?f.heading-90:0)+'deg)'
+      const marker=L.marker([f.lat,f.lon],{title,icon:L.divIcon({className:'plane',html:icon,iconSize:[24,24]})})
+      marker.bindPopup(node('div',title+' — '+description)).on('click',select).addTo(aircraft)
+      markers.set(f.id,marker)
+    }
+    return button
+  })
+  el('list').replaceChildren(...(rows.length?rows:[node('p','No airborne aircraft reported inside this radius.')]))
+}
+async function load(){
+  if(!center || paused || controller)return
+  const request=new AbortController()
+  controller=request
+  const params=new URLSearchParams(center)
+  try{
+    const local=location.hostname==='127.0.0.1' || location.hostname==='localhost'
+    const feedOrigin='' // Set to the deployed Worker origin for GitHub Pages.
+    if(!local && !feedOrigin) throw Error('The live aircraft feed is awaiting configuration.')
+    const response=await fetch(`${local?'':feedOrigin}/api/flights?${params}`,{signal:request.signal})
+    const result=await response.json()
+    if(!response.ok) throw Error(result.error)
+    if(request.signal.aborted)return
+    render(result.flights)
+    el('status').textContent=result.flights.length+' aircraft reported · '+result.source+' · '+new Date(result.updatedAt).toLocaleTimeString()
+  }catch(error){
+    if(!request.signal.aborted)el('status').textContent=error.message+' Any displayed positions may be stale.'
+  }finally{if(controller===request)controller=null}
+}
+function search(){
+  controller?.abort()
+  detailsRequest?.abort()
+  el('details').hidden=true
+  controller=null
+  center={lat:el('lat').value,lon:el('lon').value,radius:el('radius').value}
+  selected=undefined;paused=false
+  el('pause').disabled=false;el('pause').textContent='Pause refresh'
+  aircraft?.clearLayers();markers.clear();area?.clearLayers()
+  if(area){
+    const point=[Number(center.lat),Number(center.lon)]
+    L.circleMarker(point,{radius:7,color:'#0a664e',fillOpacity:1}).bindTooltip('Search centre').addTo(area)
+    const radius=L.circle(point,{radius:1000*center.radius,color:'#174f9a',fillOpacity:.07,interactive:false}).addTo(area)
+    map.fitBounds(radius.getBounds(),{padding:[16,16]})
+  }
+  el('status').textContent='Looking for aircraft…'
+  el('list').replaceChildren(node('p','Loading…'))
+  load()
+}
+el('search').onsubmit=event=>{event.preventDefault();search()}
+el('pause').onclick=()=>{
+  paused=!paused
+  el('pause').textContent=paused?'Resume refresh':'Pause refresh'
+  if(paused){controller?.abort();controller=null;el('status').textContent='Refresh paused · positions may be stale'}
+  else load()
+}
+el('locate').onclick=()=>{
+  if(!navigator.geolocation){el('status').textContent='Location is unavailable. Enter coordinates instead.';return}
+  el('locate').disabled=true
+  el('status').textContent='Requesting location…'
+  navigator.geolocation.getCurrentPosition(({coords})=>{
+    el('locate').disabled=false
+    el('lat').value=coords.latitude.toFixed(5);el('lon').value=coords.longitude.toFixed(5)
+    search()
+  },()=>{
+    el('locate').disabled=false
+    el('status').textContent='Location could not be read. Enter coordinates instead.'
+  },{timeout:12000,maximumAge:60000})
+}
+setInterval(()=>{if(!document.hidden)load()},30000)
+</script>
+</body>
+</html>
