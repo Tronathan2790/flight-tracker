@@ -142,7 +142,32 @@ async function selectFlight(flight){
   if(preview.tagName==='IMG')content.append(node('small','Aircraft photo via ADSBDB / Airport-Data'))
   if(origin && destination)content.append(node('p','Route lookup by callsign · dashed line connects the airports.'))
   showRoute(origin,destination)
-
+  if(location.hostname!=='127.0.0.1') return
+  const departure=origin?.iata_code || ''
+  const arrival=destination?.iata_code || ''
+  const hasMilduraRoute=[departure,arrival].includes('MQL')
+  const hasPilotCallsign=/^(QLK|RXA)\d{1,4}$/.test(flight.callsign)
+  if(!hasMilduraRoute && (departure || arrival || !hasPilotCallsign)) return
+  const params=new URLSearchParams({callsign:flight.callsign,flight:callsign_iata || '',departure,arrival})
+  const scheduleStatus=node('p','Looking up scheduled times…')
+  content.append(scheduleStatus)
+  try {
+    const scheduleResponse=await fetch('/api/schedule?'+params,{
+      signal:AbortSignal.any([request.signal,AbortSignal.timeout(6000)])
+    })
+    if(!scheduleResponse.ok) throw Error('Schedule lookup failed')
+    const schedule=await scheduleResponse.json()
+    if(request.signal.aborted)return
+    if(schedule.status==='available'){
+      list.append(node('dt',`Scheduled departure (${schedule.departureAirport})`),node('dd',schedule.departure),
+        node('dt',`Scheduled arrival (${schedule.arrivalAirport})`),node('dd',schedule.arrival))
+      scheduleStatus.textContent='Scheduled times via AirLabs, in each airport’s local time.'
+    }else{
+      scheduleStatus.textContent=schedule.status==='unconfigured' ? 'AirLabs key required for scheduled times.' : 'Scheduled times unavailable for this flight.'
+    }
+  }catch{
+    if(!request.signal.aborted) scheduleStatus.textContent='Scheduled times temporarily unavailable.'
+  }
 }
 
 function render(flights){
